@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseSecure — MSP Security Posture, Domain &amp; Dark Web Monitor</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230ea5e9'/%3E%3Cpath d='M16 5l9 4v7c0 5.5-3.8 10.1-9 11.5C10.8 26.1 7 21.5 7 16V9l9-4z' fill='none' stroke='white' stroke-width='2.3' stroke-linejoin='round'/%3E%3Cpath d='M12 16l3 3 5-6' fill='none' stroke='white' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l8 3.5V12c0 4.8-3.3 8.8-8 10-4.7-1.2-8-5.2-8-10V6.5L12 3z"/>
+            <path d="M9 12.2l2.2 2.2 4.3-4.6"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">PulseSecure</span>
+          <span class="brand-sub">Domain, Surface &amp; Dark Web</span>
+        </div>
+      </div>
+
+      <div class="sidebar-org-wrap">
+        <label class="micro-label" for="global-org-select">Client Organization</label>
+        <select id="global-org-select" class="input compact"></select>
+      </div>
+
+      <nav class="nav-scroll" aria-label="Primary Navigation">
+        <div class="nav-group">
+          <div class="nav-group-label">Security Operations</div>
+          <button class="nav-item active" data-view="dashboard">
+            <span class="nav-dot"></span><span>Security Dashboard</span>
+          </button>
+          <button class="nav-item" data-view="domains">
+            <span class="nav-dot"></span><span>Domain &amp; Email Scan</span>
+            <span class="nav-badge" id="badge-domains">0</span>
+          </button>
+          <button class="nav-item" data-view="darkweb">
+            <span class="nav-dot"></span><span>Dark Web Monitor</span>
+            <span class="nav-badge rose" id="badge-darkweb" style="display:none">0</span>
+          </button>
+          <button class="nav-item" data-view="surface">
+            <span class="nav-dot"></span><span>Attack Surface &amp; Brand</span>
+          </button>
+          <button class="nav-item" data-view="findings">
+            <span class="nav-dot"></span><span>Findings &amp; SecOps</span>
+            <span class="nav-badge amber" id="badge-findings" style="display:none">0</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">Governance &amp; Admin</div>
+          <button class="nav-item" data-view="compliance">
+            <span class="nav-dot"></span><span>CIS &amp; Cyber Insurance</span>
+          </button>
+          <button class="nav-item" data-view="settings">
+            <span class="nav-dot"></span><span>Integrations &amp; API Keys</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">Pulse Apps Suite</div>
+          <a class="nav-item nav-link" href="https://home.bk-designs.com" target="_blank" rel="noopener">
+            <span class="nav-dot cyan"></span><span>Pulse Home SSO &nearr;</span>
+          </a>
+          <a class="nav-item nav-link" href="https://pulsermm.bk-designs.com" target="_blank" rel="noopener">
+            <span class="nav-dot indigo"></span><span>PulseRMM Console &nearr;</span>
+          </a>
+          <a class="nav-item nav-link" href="https://pulsepatch.bk-designs.com" target="_blank" rel="noopener">
+            <span class="nav-dot emerald"></span><span>PulsePatch &nearr;</span>
+          </a>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="op-pill">
+          <div class="op-avatar" id="op-avatar">PS</div>
+          <div style="min-width:0;flex:1">
+            <div class="op-name" id="op-name">Pulse Operator</div>
+            <div class="op-role" id="op-role">Security Operations</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-only" id="btn-menu" title="Menu">&#9776;</button>
+          <div>
+            <h1 id="page-title">Security Dashboard</h1>
+            <p id="page-subtitle">Unified multi-tenant external posture, email authentication &amp; dark web exposure monitor</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="btn secondary sm" id="btn-sync-rmm">Sync PulseRMM</button>
+          <button class="btn secondary sm" id="btn-export-report">Executive Report</button>
+          <button class="icon-btn" id="btn-theme" title="Toggle dark/light theme">&#9728;</button>
+        </div>
+      </header>
+
+      <main class="content" id="view-container">
+        <div class="loading-box">Loading PulseSecure console...</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal Host -->
+  <div class="modal-backdrop" id="modal-backdrop" hidden>
+    <div class="modal-panel" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-title">Details</h2>
+          <p id="modal-subtitle" class="muted"></p>
+        </div>
+        <button class="icon-btn" id="modal-close" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
