@@ -66,6 +66,10 @@ const PS = {
       headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
     });
+    if (res.status === 401 && path !== "/api/auth/me") {
+      location.replace("/login.html?sso=expired");
+      throw new Error("Authentication required.");
+    }
     const text = await res.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
@@ -94,6 +98,39 @@ const PS = {
       if (e.target.id === "modal-backdrop") this.closeModal();
     };
 
+    // Enforce Pulse Home SSO authentication before rendering app
+    try {
+      const me = await this.api("/api/auth/me");
+      if (!me || !me.authenticated || !me.user) {
+        const nextHash = location.hash.replace(/^#/, "");
+        location.replace("/login.html" + (nextHash ? "?next=" + encodeURIComponent(nextHash) : ""));
+        return;
+      }
+      this.state.user = me.user;
+      const name = me.user.full_name || me.user.email || "Pulse Operator";
+      document.getElementById("op-name").textContent = name;
+      document.getElementById("op-role").textContent = me.user.is_admin ? (me.user.role || "Master Admin") : (me.user.role || "Technician");
+      const initials = name.split(/\s+/).map((p) => p[0]).join("").slice(0, 2).toUpperCase() || "PS";
+      document.getElementById("op-avatar").textContent = initials;
+      if (!me.user.is_admin) {
+        const navSet = document.getElementById("nav-settings");
+        if (navSet) navSet.style.display = "none";
+        const syncBtn = document.getElementById("btn-sync-rmm");
+        if (syncBtn) syncBtn.style.display = "none";
+      }
+    } catch {
+      location.replace("/login.html");
+      return;
+    }
+
+    const signOutBtn = document.getElementById("btn-sign-out");
+    if (signOutBtn) {
+      signOutBtn.onclick = async () => {
+        try { await this.api("/api/auth/logout", { method: "POST" }); } catch {}
+        location.replace("/login.html?sso=loggedout");
+      };
+    }
+
     // Nav clicks
     document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
       btn.onclick = () => {
@@ -109,23 +146,11 @@ const PS = {
       window.open(`/api/reports/client?org_id=${encodeURIComponent(oid)}`, "_blank", "noopener");
     };
 
-    try {
-      const me = await this.api("/api/auth/me");
-      this.state.user = me.user;
-      if (me.user) {
-        const name = me.user.full_name || me.user.email || "Pulse Operator";
-        document.getElementById("op-name").textContent = name;
-        document.getElementById("op-role").textContent = me.user.role || "SecOps";
-        const initials = name.split(/\s+/).map((p) => p[0]).join("").slice(0, 2).toUpperCase() || "PS";
-        document.getElementById("op-avatar").textContent = initials;
-      }
-    } catch {}
-
     await this.loadOrgs();
 
     // Check URL hash or query param
     const hash = location.hash.replace(/^#/, "");
-    const valid = ["dashboard", "domains", "darkweb", "surface", "findings", "compliance", "settings"];
+    const valid = ["dashboard", "domains", "darkweb", "surface", "findings", "compliance", ...(this.state.user?.is_admin ? ["settings"] : [])];
     this.navigate(valid.includes(hash) ? hash : "dashboard");
   },
 
@@ -134,9 +159,18 @@ const PS = {
     this.state.orgs = data.organizations || [];
     const sel = document.getElementById("global-org-select");
     const cur = this.state.orgId;
-    sel.innerHTML = `<option value="">All Clients (${this.state.orgs.length})</option>` +
+    const isAllAllowed = (this.state.user?.allowed_clients || ["all"]).includes("all");
+    const allLabel = isAllAllowed ? `All Clients (${this.state.orgs.length})` : `All My Clients (${this.state.orgs.length})`;
+    const showAllOption = isAllAllowed || this.state.orgs.length > 1;
+    sel.innerHTML = (showAllOption ? `<option value="">${allLabel}</option>` : "") +
       this.state.orgs.map((o) => `<option value="${this.esc(o.id)}">${this.esc(o.name)}${o.code ? ` (${this.esc(o.code)})` : ""}</option>`).join("");
-    sel.value = this.state.orgs.some((o) => o.id === cur) ? cur : "";
+    if (this.state.orgs.some((o) => o.id === cur)) {
+      sel.value = cur;
+    } else if (!showAllOption && this.state.orgs.length === 1) {
+      sel.value = this.state.orgs[0].id;
+    } else {
+      sel.value = "";
+    }
     this.state.orgId = sel.value;
     sel.onchange = () => {
       this.state.orgId = sel.value;

@@ -5,9 +5,17 @@ import { nowIso, randomHex, randomId, scoreToGrade, verifyPulseHomeSsoToken } fr
 import { normalizeDomain, runFullDomainScan, scanLookalikeDomains } from "./dns_scanner.js";
 import { checkPwnedPassword, runDarkWebScan } from "./darkweb_scanner.js";
 import { buildExecutiveReportHtml, evaluateOrgCompliance, recomputeOrgScore } from "./compliance.js";
+import {
+  authenticateRequest,
+  buildOrgFilter,
+  canAccessOrg,
+  getSessionUser,
+  handleSyncUserWebhook,
+  resolveAllowedOrgIds,
+  SESSION_COOKIE,
+} from "./auth_guard.js";
 
-const APP_VERSION = "1.0.0";
-const SESSION_COOKIE = "pulse_secure_session";
+const APP_VERSION = "1.1.0";
 const SESSION_TTL_SEC = 7 * 24 * 3600;
 const SECRET_SETTING_KEYS = new Set([
   "sso_signing_secret",
@@ -109,20 +117,6 @@ async function logAudit(env, actor, action, target = "", detail = "") {
       .bind(randomId("aud"), String(actor || "system"), action, String(target || ""), String(detail || ""), nowIso())
       .run();
   } catch {}
-}
-
-async function getSessionUser(request, env) {
-  const tok = parseCookies(request)[SESSION_COOKIE];
-  if (!tok) return null;
-  const row = await env.DB.prepare("SELECT * FROM sessions WHERE token=?").bind(tok).first();
-  if (!row || row.expires_at < nowIso()) return null;
-  return {
-    email: row.email,
-    full_name: row.full_name,
-    role: row.role,
-    is_admin: Boolean(row.is_admin),
-    allowed_clients: parseJsonSafe(row.allowed_clients, ["all"]),
-  };
 }
 
 async function escalateToPulseRmm(env, settings, payload) {
@@ -518,14 +512,25 @@ async function handleApi(request, env, ctx) {
     return jsonResp(request, { status: "ok", service: "PulseSecure", version: APP_VERSION, time: nowIso() });
   }
 
-  // Pulse Home SSO Callback
+  // Pulse Home SSO Callback (validates HMAC-SHA256 signature & allowed_apps)
   if (method === "GET" && path === "/api/auth/sso-callback") {
     const tok = String(url.searchParams.get("token") || "").trim();
     const settings = await getSettingsMap(env);
     const payload = await verifyPulseHomeSsoToken(tok, settings.sso_signing_secret);
     if (!payload) {
-      return Response.redirect(new URL("/?sso=invalid", url.origin).toString(), 302);
+      return Response.redirect(new URL("/login.html?sso=invalid", url.origin).toString(), 302);
     }
+    const allowedApps = Array.isArray(payload.allowed_apps) ? payload.allowed_apps : ["all"];
+    if (!allowedApps.includes("all") && !allowedApps.includes("pulsesecure")) {
+      await logAudit(env, payload.email, "sso.denied", "pulsesecure", "Blocked login: pulsesecure not in allowed_apps");
+      return Response.redirect(new URL("/login.html?sso=forbidden", url.origin).toString(), 302);
+    }
+    const mergedClients = Array.from(
+      new Set([
+        ...(Array.isArray(payload.allowed_clients) ? payload.allowed_clients : ["all"]),
+        ...(Array.isArray(payload.allowed_client_sites) ? payload.allowed_client_sites : []),
+      ]),
+    );
     const sessTok = randomHex(24);
     const now = nowIso();
     const exp = new Date(Date.now() + SESSION_TTL_SEC * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -538,12 +543,12 @@ async function handleApi(request, env, ctx) {
         String(payload.full_name || payload.email),
         String(payload.role || "technician"),
         payload.is_admin ? 1 : 0,
-        JSON.stringify(payload.allowed_clients || ["all"]),
+        JSON.stringify(mergedClients.length ? mergedClients : ["all"]),
         exp,
         now,
       )
       .run();
-    await logAudit(env, payload.email, "sso.login", "pulse-home", "Signed into PulseSecure via Pulse Home SSO");
+    await logAudit(env, payload.email, "sso.login", "pulse-home", `Signed in via Pulse Home SSO (admin=${Boolean(payload.is_admin)}, clients=${mergedClients.join(",")})`);
     const nextView = String(url.searchParams.get("next") || "").replace(/[^a-z0-9_-]/gi, "");
     const cookie = `${SESSION_COOKIE}=${encodeURIComponent(sessTok)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_SEC}`;
     return new Response(null, {
@@ -552,12 +557,19 @@ async function handleApi(request, env, ctx) {
     });
   }
 
+  // Real-time permission sync / session revocation webhook from Pulse Home
+  if (method === "POST" && path === "/api/auth/sync-user") {
+    const settings = await getSettingsMap(env);
+    const res = await handleSyncUserWebhook(request, env, settings, logAudit);
+    return jsonResp(request, res.data, res.status);
+  }
+
   if (method === "GET" && path === "/api/auth/me") {
     const user = await getSessionUser(request, env);
     const settings = await getSettingsMap(env);
     return jsonResp(request, {
       authenticated: Boolean(user),
-      user: user || { email: "operator@bk-designs.com", full_name: "Pulse Operator", role: "master_admin", is_admin: true, allowed_clients: ["all"] },
+      user: user || null,
       pulsehome_url: settings.pulsehome_url,
       pulsermm_url: settings.pulsermm_url,
       pulsepatch_url: settings.pulsepatch_url,
@@ -572,12 +584,9 @@ async function handleApi(request, env, ctx) {
     });
   }
 
-  const sessUser = await getSessionUser(request, env);
-  const actor = sessUser?.email || "operator";
-
-  // Portal & PulseRMM Summary (lightweight, called by Pulse Home & PulseRMM)
+  // Lightweight numeric-only summary for Pulse Home tile badge (no PII/client details)
   if (method === "GET" && path === "/api/integrations/pulsermm/summary") {
-    const orgs = (await env.DB.prepare("SELECT * FROM organizations ORDER BY name").all()).results || [];
+    const orgs = (await env.DB.prepare("SELECT security_score, grade FROM organizations").all()).results || [];
     const domCount = await env.DB.prepare("SELECT COUNT(*) AS c FROM domains").first();
     const openCrit = await env.DB.prepare("SELECT COUNT(*) AS c FROM security_findings WHERE status='open' AND severity='critical'").first();
     const openHigh = await env.DB.prepare("SELECT COUNT(*) AS c FROM security_findings WHERE status='open' AND severity='high'").first();
@@ -598,20 +607,33 @@ async function handleApi(request, env, ctx) {
     });
   }
 
+  // ---- STRICT AUTH GATE: Every API route below requires Pulse Home SSO session or trusted PulseRMM token ----
+  const settings = await getSettingsMap(env);
+  const authUser = await authenticateRequest(request, env, settings);
+  if (!authUser) {
+    return errResp(request, "Authentication required. Sign in via Pulse Home SSO (https://home.bk-designs.com).", 401);
+  }
+  const actor = authUser.email;
+  const allowedOrgIds = await resolveAllowedOrgIds(env, authUser);
+
   // Dashboard Overview
   if (method === "GET" && path === "/api/dashboard") {
-    const orgId = url.searchParams.get("org_id") || "";
-    const whereOrg = orgId ? "WHERE org_id=?" : "";
-    const bindOrg = orgId ? [orgId] : [];
+    const reqOrgId = url.searchParams.get("org_id") || "";
+    const orgScope = buildOrgFilter(allowedOrgIds, reqOrgId, "org_id");
+    if (orgScope.forbidden) return errResp(request, "Forbidden: you do not have access to this client.", 403);
+    const dScope = buildOrgFilter(allowedOrgIds, reqOrgId, "d.org_id");
+    const fScope = buildOrgFilter(allowedOrgIds, reqOrgId, "f.org_id");
+    const eScope = buildOrgFilter(allowedOrgIds, reqOrgId, "e.org_id");
+    const oScope = buildOrgFilter(allowedOrgIds, "", "id");
 
-    const orgs = (await env.DB.prepare("SELECT * FROM organizations ORDER BY name").all()).results || [];
-    const domains = (await env.DB.prepare(`SELECT d.*, o.name AS org_name, o.code AS org_code FROM domains d JOIN organizations o ON o.id=d.org_id ${orgId ? "WHERE d.org_id=?" : ""} ORDER BY d.score ASC, d.domain ASC`).bind(...bindOrg).all()).results || [];
-    const findings = (await env.DB.prepare(`SELECT f.*, o.name AS org_name FROM security_findings f JOIN organizations o ON o.id=f.org_id WHERE f.status='open' ${orgId ? "AND f.org_id=?" : ""} ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, f.last_seen_at DESC LIMIT 40`).bind(...bindOrg).all()).results || [];
-    const exposures = (await env.DB.prepare(`SELECT e.*, o.name AS org_name FROM darkweb_exposures e JOIN organizations o ON o.id=e.org_id WHERE e.status NOT IN ('mitigated','false_positive') ${orgId ? "AND e.org_id=?" : ""} ORDER BY CASE e.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END, e.detected_at DESC LIMIT 40`).bind(...bindOrg).all()).results || [];
-    const targetsCount = await env.DB.prepare(`SELECT COUNT(*) AS c FROM darkweb_targets ${whereOrg}`).bind(...bindOrg).first();
-    const subCount = await env.DB.prepare(`SELECT COUNT(*) AS c FROM subdomains ${whereOrg}`).bind(...bindOrg).first();
-    const lookalikeHits = await env.DB.prepare(`SELECT COUNT(*) AS c FROM lookalike_domains WHERE registered=1 ${orgId ? "AND org_id=?" : ""}`).bind(...bindOrg).first();
-    const compRows = (await env.DB.prepare(`SELECT status FROM compliance_checks ${whereOrg}`).bind(...bindOrg).all()).results || [];
+    const orgs = (await env.DB.prepare(`SELECT * FROM organizations ${oScope.sql ? `WHERE ${oScope.sql}` : ""} ORDER BY name`).bind(...oScope.params).all()).results || [];
+    const domains = (await env.DB.prepare(`SELECT d.*, o.name AS org_name, o.code AS org_code FROM domains d JOIN organizations o ON o.id=d.org_id ${dScope.sql ? `WHERE ${dScope.sql}` : ""} ORDER BY d.score ASC, d.domain ASC`).bind(...dScope.params).all()).results || [];
+    const findings = (await env.DB.prepare(`SELECT f.*, o.name AS org_name FROM security_findings f JOIN organizations o ON o.id=f.org_id WHERE f.status='open' ${fScope.sql ? `AND ${fScope.sql}` : ""} ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, f.last_seen_at DESC LIMIT 40`).bind(...fScope.params).all()).results || [];
+    const exposures = (await env.DB.prepare(`SELECT e.*, o.name AS org_name FROM darkweb_exposures e JOIN organizations o ON o.id=e.org_id WHERE e.status NOT IN ('mitigated','false_positive') ${eScope.sql ? `AND ${eScope.sql}` : ""} ORDER BY CASE e.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END, e.detected_at DESC LIMIT 40`).bind(...eScope.params).all()).results || [];
+    const targetsCount = await env.DB.prepare(`SELECT COUNT(*) AS c FROM darkweb_targets ${orgScope.sql ? `WHERE ${orgScope.sql}` : ""}`).bind(...orgScope.params).first();
+    const subCount = await env.DB.prepare(`SELECT COUNT(*) AS c FROM subdomains ${orgScope.sql ? `WHERE ${orgScope.sql}` : ""}`).bind(...orgScope.params).first();
+    const lookalikeHits = await env.DB.prepare(`SELECT COUNT(*) AS c FROM lookalike_domains WHERE registered=1 ${orgScope.sql ? `AND ${orgScope.sql}` : ""}`).bind(...orgScope.params).first();
+    const compRows = (await env.DB.prepare(`SELECT status FROM compliance_checks ${orgScope.sql ? `WHERE ${orgScope.sql}` : ""}`).bind(...orgScope.params).all()).results || [];
 
     const scoredDomains = domains.filter((d) => d.last_scan_at);
     const avgScore = scoredDomains.length
@@ -645,12 +667,14 @@ async function handleApi(request, env, ctx) {
     });
   }
 
-  // Organizations
+  // Organizations (filtered to allowed_clients)
   if (method === "GET" && path === "/api/organizations") {
-    const orgs = (await env.DB.prepare("SELECT * FROM organizations ORDER BY name").all()).results || [];
+    const oScope = buildOrgFilter(allowedOrgIds, "", "id");
+    const orgs = (await env.DB.prepare(`SELECT * FROM organizations ${oScope.sql ? `WHERE ${oScope.sql}` : ""} ORDER BY name`).bind(...oScope.params).all()).results || [];
     return jsonResp(request, { organizations: orgs });
   }
   if (method === "POST" && path === "/api/organizations") {
+    if (!authUser.is_admin) return errResp(request, "Administrator privileges required (managed in Pulse Home).", 403);
     const b = await readJson(request);
     const name = String(b.name || "").trim();
     if (!name) return errResp(request, "Organization name is required.");
@@ -679,29 +703,32 @@ async function handleApi(request, env, ctx) {
 
   const orgDelMatch = path.match(/^\/api\/organizations\/([^/]+)$/);
   if (orgDelMatch && method === "DELETE") {
+    if (!authUser.is_admin) return errResp(request, "Administrator privileges required (managed in Pulse Home).", 403);
     await env.DB.prepare("DELETE FROM organizations WHERE id=?").bind(orgDelMatch[1]).run();
     await logAudit(env, actor, "org.delete", orgDelMatch[1], "Deleted organization");
     return jsonResp(request, { ok: true });
   }
 
-  // Sync from PulseRMM
+  // Sync from PulseRMM (Admin only)
   if (method === "POST" && path === "/api/integrations/pulsermm/sync") {
-    const settings = await getSettingsMap(env);
+    if (!authUser.is_admin) return errResp(request, "Administrator privileges required to sync clients.", 403);
     const res = await syncClientsFromPulseRmm(env, settings, actor);
     return jsonResp(request, res);
   }
 
   // Domains CRUD
   if (method === "GET" && path === "/api/domains") {
-    const orgId = url.searchParams.get("org_id") || "";
+    const reqOrgId = url.searchParams.get("org_id") || "";
+    const dScope = buildOrgFilter(allowedOrgIds, reqOrgId, "d.org_id");
+    if (dScope.forbidden) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const rows = (
       await env.DB.prepare(
         `SELECT d.*, o.name AS org_name, o.code AS org_code
          FROM domains d JOIN organizations o ON o.id=d.org_id
-         ${orgId ? "WHERE d.org_id=?" : ""}
+         ${dScope.sql ? `WHERE ${dScope.sql}` : ""}
          ORDER BY o.name ASC, d.is_primary DESC, d.domain ASC`,
       )
-        .bind(...(orgId ? [orgId] : []))
+        .bind(...dScope.params)
         .all()
     ).results || [];
     return jsonResp(request, { domains: rows });
@@ -713,6 +740,7 @@ async function handleApi(request, env, ctx) {
     const orgId = String(b.org_id || "").trim();
     if (!domain) return errResp(request, "Please enter a valid domain name (e.g., example.com).");
     if (!orgId) return errResp(request, "Organization (org_id) is required.");
+    if (!canAccessOrg(allowedOrgIds, orgId)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const now = nowIso();
     const id = randomId("dom");
     try {
@@ -733,7 +761,6 @@ async function handleApi(request, env, ctx) {
     const domRow = await env.DB.prepare("SELECT * FROM domains WHERE id=?").bind(id).first();
     let scanResult = null;
     if (b.scan_now !== false) {
-      const settings = await getSettingsMap(env);
       const scan = await runFullDomainScan(domain, {
         shodanApiKey: settings.shodan_api_key,
         virustotalApiKey: settings.virustotal_api_key,
@@ -744,12 +771,11 @@ async function handleApi(request, env, ctx) {
     return jsonResp(request, { ok: true, domain: updated, scan: scanResult?.scan || null }, 201);
   }
 
-  // Ad-hoc Quick Domain Scan (no DB write required — great for prospect audits)
+  // Ad-hoc Quick Domain Scan (no DB write required — authenticated users only)
   if (method === "POST" && path === "/api/domains/quick-scan") {
     const b = await readJson(request);
     const domain = normalizeDomain(b.domain);
     if (!domain) return errResp(request, "Please enter a valid domain name.");
-    const settings = await getSettingsMap(env);
     const scan = await runFullDomainScan(domain, {
       shodanApiKey: settings.shodan_api_key,
       virustotalApiKey: settings.virustotal_api_key,
@@ -764,6 +790,7 @@ async function handleApi(request, env, ctx) {
     const subAction = domActionMatch[2] || "";
     const domRow = await env.DB.prepare("SELECT * FROM domains WHERE id=?").bind(domId).first();
     if (!domRow) return errResp(request, "Domain not found.", 404);
+    if (!canAccessOrg(allowedOrgIds, domRow.org_id)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
 
     if (method === "DELETE" && !subAction) {
       await env.DB.prepare("DELETE FROM domains WHERE id=?").bind(domId).run();
@@ -773,7 +800,6 @@ async function handleApi(request, env, ctx) {
     }
 
     if (method === "POST" && subAction === "scan") {
-      const settings = await getSettingsMap(env);
       const scan = await runFullDomainScan(domRow.domain, {
         shodanApiKey: settings.shodan_api_key,
         virustotalApiKey: settings.virustotal_api_key,
@@ -867,23 +893,25 @@ async function handleApi(request, env, ctx) {
 
   // Attack Surface consolidated view
   if (method === "GET" && path === "/api/attack-surface") {
-    const orgId = url.searchParams.get("org_id") || "";
-    const bind = orgId ? [orgId] : [];
+    const reqOrgId = url.searchParams.get("org_id") || "";
+    const sScope = buildOrgFilter(allowedOrgIds, reqOrgId, "s.org_id");
+    const lScope = buildOrgFilter(allowedOrgIds, reqOrgId, "l.org_id");
+    if (sScope.forbidden) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const subdomains = (
       await env.DB.prepare(
         `SELECT s.*, d.domain AS parent_domain, o.name AS org_name
          FROM subdomains s JOIN domains d ON d.id=s.domain_id JOIN organizations o ON o.id=s.org_id
-         ${orgId ? "WHERE s.org_id=?" : ""}
+         ${sScope.sql ? `WHERE ${sScope.sql}` : ""}
          ORDER BY CASE WHEN s.takeover_risk != 'none' THEN 0 ELSE 1 END, s.hostname ASC LIMIT 200`,
-      ).bind(...bind).all()
+      ).bind(...sScope.params).all()
     ).results || [];
     const lookalikes = (
       await env.DB.prepare(
         `SELECT l.*, d.domain AS parent_domain, o.name AS org_name
          FROM lookalike_domains l JOIN domains d ON d.id=l.domain_id JOIN organizations o ON o.id=l.org_id
-         ${orgId ? "WHERE l.org_id=?" : ""}
+         ${lScope.sql ? `WHERE ${lScope.sql}` : ""}
          ORDER BY l.registered DESC, CASE l.risk_level WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, l.candidate_domain ASC LIMIT 200`,
-      ).bind(...bind).all()
+      ).bind(...lScope.params).all()
     ).results || [];
     return jsonResp(request, {
       subdomains: subdomains.map((s) => ({ ...s, resolved_ips: parseJsonSafe(s.resolved_ips, []) })),
@@ -893,15 +921,17 @@ async function handleApi(request, env, ctx) {
 
   // Dark Web Targets & Exposures
   if (method === "GET" && path === "/api/darkweb/targets") {
-    const orgId = url.searchParams.get("org_id") || "";
+    const reqOrgId = url.searchParams.get("org_id") || "";
+    const tScope = buildOrgFilter(allowedOrgIds, reqOrgId, "t.org_id");
+    if (tScope.forbidden) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const rows = (
       await env.DB.prepare(
         `SELECT t.*, o.name AS org_name, o.code AS org_code
          FROM darkweb_targets t JOIN organizations o ON o.id=t.org_id
-         ${orgId ? "WHERE t.org_id=?" : ""}
+         ${tScope.sql ? `WHERE ${tScope.sql}` : ""}
          ORDER BY t.exposure_count DESC, t.created_at DESC`,
       )
-        .bind(...(orgId ? [orgId] : []))
+        .bind(...tScope.params)
         .all()
     ).results || [];
     return jsonResp(request, { targets: rows });
@@ -913,6 +943,7 @@ async function handleApi(request, env, ctx) {
     const targetType = ["domain", "email", "brand"].includes(b.target_type) ? b.target_type : "domain";
     let targetValue = String(b.target_value || "").trim().toLowerCase();
     if (!orgId) return errResp(request, "Organization (org_id) is required.");
+    if (!canAccessOrg(allowedOrgIds, orgId)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     if (!targetValue) return errResp(request, "Target value is required.");
     if (targetType === "domain") {
       targetValue = normalizeDomain(targetValue);
@@ -935,7 +966,6 @@ async function handleApi(request, env, ctx) {
     const row = await env.DB.prepare("SELECT * FROM darkweb_targets WHERE id=?").bind(id).first();
     let scanOut = null;
     if (b.scan_now !== false) {
-      const settings = await getSettingsMap(env);
       const res = await runDarkWebScan(targetType, targetValue, settings);
       scanOut = await persistDarkWebResult(env, row, res, settings, actor);
     }
@@ -949,13 +979,13 @@ async function handleApi(request, env, ctx) {
     const act = dwtMatch[2] || "";
     const row = await env.DB.prepare("SELECT * FROM darkweb_targets WHERE id=?").bind(tid).first();
     if (!row) return errResp(request, "Watch target not found.", 404);
+    if (!canAccessOrg(allowedOrgIds, row.org_id)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     if (method === "DELETE" && !act) {
       await env.DB.prepare("DELETE FROM darkweb_targets WHERE id=?").bind(tid).run();
       await recomputeOrgScore(env, row.org_id);
       return jsonResp(request, { ok: true });
     }
     if (method === "POST" && act === "scan") {
-      const settings = await getSettingsMap(env);
       const res = await runDarkWebScan(row.target_type, row.target_value, settings);
       const out = await persistDarkWebResult(env, row, res, settings, actor);
       const updated = await env.DB.prepare("SELECT * FROM darkweb_targets WHERE id=?").bind(tid).first();
@@ -965,11 +995,12 @@ async function handleApi(request, env, ctx) {
 
   if (method === "POST" && path === "/api/darkweb/scan-all") {
     const b = await readJson(request);
-    const orgId = String(b.org_id || "").trim();
-    const settings = await getSettingsMap(env);
+    const reqOrgId = String(b.org_id || "").trim();
+    const tScope = buildOrgFilter(allowedOrgIds, reqOrgId, "org_id");
+    if (tScope.forbidden) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const targets = (
-      await env.DB.prepare(`SELECT * FROM darkweb_targets ${orgId ? "WHERE org_id=?" : ""} ORDER BY COALESCE(last_checked_at,'') ASC LIMIT 8`)
-        .bind(...(orgId ? [orgId] : []))
+      await env.DB.prepare(`SELECT * FROM darkweb_targets ${tScope.sql ? `WHERE ${tScope.sql}` : ""} ORDER BY COALESCE(last_checked_at,'') ASC LIMIT 8`)
+        .bind(...tScope.params)
         .all()
     ).results || [];
     let totalFound = 0;
@@ -984,11 +1015,13 @@ async function handleApi(request, env, ctx) {
   }
 
   if (method === "GET" && path === "/api/darkweb/exposures") {
-    const orgId = url.searchParams.get("org_id") || "";
+    const reqOrgId = url.searchParams.get("org_id") || "";
     const status = url.searchParams.get("status") || "";
+    const eScope = buildOrgFilter(allowedOrgIds, reqOrgId, "e.org_id");
+    if (eScope.forbidden) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const clauses = [];
     const params = [];
-    if (orgId) { clauses.push("e.org_id=?"); params.push(orgId); }
+    if (eScope.sql) { clauses.push(eScope.sql); params.push(...eScope.params); }
     if (status) { clauses.push("e.status=?"); params.push(status); }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = (
@@ -1012,6 +1045,7 @@ async function handleApi(request, env, ctx) {
     const act = expMatch[2] || "";
     const row = await env.DB.prepare("SELECT * FROM darkweb_exposures WHERE id=?").bind(eid).first();
     if (!row) return errResp(request, "Exposure not found.", 404);
+    if (!canAccessOrg(allowedOrgIds, row.org_id)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     if (method === "PUT" && !act) {
       const b = await readJson(request);
       const st = String(b.status || "").toLowerCase();
@@ -1025,7 +1059,6 @@ async function handleApi(request, env, ctx) {
       return jsonResp(request, { ok: true, id: eid, status: st });
     }
     if (method === "POST" && act === "escalate") {
-      const settings = await getSettingsMap(env);
       const org = await env.DB.prepare("SELECT * FROM organizations WHERE id=?").bind(row.org_id).first();
       const esc = await escalateToPulseRmm(env, settings, {
         site_id: org?.pulsermm_site_id || "",
@@ -1054,11 +1087,13 @@ async function handleApi(request, env, ctx) {
 
   // Security Findings
   if (method === "GET" && path === "/api/findings") {
-    const orgId = url.searchParams.get("org_id") || "";
+    const reqOrgId = url.searchParams.get("org_id") || "";
     const status = url.searchParams.get("status") || "open";
+    const fScope = buildOrgFilter(allowedOrgIds, reqOrgId, "f.org_id");
+    if (fScope.forbidden) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const clauses = [];
     const params = [];
-    if (orgId) { clauses.push("f.org_id=?"); params.push(orgId); }
+    if (fScope.sql) { clauses.push(fScope.sql); params.push(...fScope.params); }
     if (status && status !== "all") { clauses.push("f.status=?"); params.push(status); }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = (
@@ -1082,6 +1117,7 @@ async function handleApi(request, env, ctx) {
     const act = fndMatch[2] || "";
     const row = await env.DB.prepare("SELECT * FROM security_findings WHERE id=?").bind(fid).first();
     if (!row) return errResp(request, "Finding not found.", 404);
+    if (!canAccessOrg(allowedOrgIds, row.org_id)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     if (method === "PUT" && !act) {
       const b = await readJson(request);
       const st = String(b.status || "").toLowerCase();
@@ -1091,7 +1127,6 @@ async function handleApi(request, env, ctx) {
       return jsonResp(request, { ok: true, id: fid, status: st });
     }
     if (method === "POST" && act === "escalate") {
-      const settings = await getSettingsMap(env);
       const org = await env.DB.prepare("SELECT * FROM organizations WHERE id=?").bind(row.org_id).first();
       const esc = await escalateToPulseRmm(env, settings, {
         site_id: org?.pulsermm_site_id || "",
@@ -1110,13 +1145,14 @@ async function handleApi(request, env, ctx) {
 
   // Compliance & Executive Report
   if (method === "GET" && path === "/api/compliance") {
-    const orgId = url.searchParams.get("org_id") || "";
+    let orgId = url.searchParams.get("org_id") || "";
     if (!orgId) {
-      const firstOrg = await env.DB.prepare("SELECT id FROM organizations ORDER BY name LIMIT 1").first();
-      if (!firstOrg) return jsonResp(request, { checks: [], org_id: "" });
-      const checks = await evaluateOrgCompliance(env, firstOrg.id);
-      return jsonResp(request, { org_id: firstOrg.id, checks });
+      const oScope = buildOrgFilter(allowedOrgIds, "", "id");
+      const firstOrg = await env.DB.prepare(`SELECT id FROM organizations ${oScope.sql ? `WHERE ${oScope.sql}` : ""} ORDER BY name LIMIT 1`).bind(...oScope.params).first();
+      orgId = firstOrg?.id || "";
     }
+    if (!orgId) return jsonResp(request, { checks: [], org_id: "" });
+    if (!canAccessOrg(allowedOrgIds, orgId)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     let checks = (await env.DB.prepare("SELECT * FROM compliance_checks WHERE org_id=? ORDER BY control_id").bind(orgId).all()).results || [];
     if (checks.length === 0) checks = await evaluateOrgCompliance(env, orgId);
     return jsonResp(request, { org_id: orgId, checks });
@@ -1126,12 +1162,16 @@ async function handleApi(request, env, ctx) {
     const b = await readJson(request);
     const orgId = String(b.org_id || "").trim();
     if (!orgId) return errResp(request, "org_id is required.");
+    if (!canAccessOrg(allowedOrgIds, orgId)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const checks = await evaluateOrgCompliance(env, orgId, b.telemetry || {});
     return jsonResp(request, { ok: true, org_id: orgId, checks });
   }
 
   const cmpMatch = path.match(/^\/api\/compliance\/([^/]+)$/);
   if (cmpMatch && method === "PUT") {
+    const existing = await env.DB.prepare("SELECT org_id FROM compliance_checks WHERE id=?").bind(cmpMatch[1]).first();
+    if (!existing) return errResp(request, "Control not found.", 404);
+    if (!canAccessOrg(allowedOrgIds, existing.org_id)) return errResp(request, "Forbidden: you do not have access to this client.", 403);
     const b = await readJson(request);
     const st = String(b.status || "unknown").toLowerCase();
     if (!["pass", "warning", "fail", "unknown"].includes(st)) return errResp(request, "Invalid compliance status.");
@@ -1142,10 +1182,14 @@ async function handleApi(request, env, ctx) {
   }
 
   if (method === "GET" && path === "/api/reports/client") {
-    const orgId = url.searchParams.get("org_id") || "";
-    const org = orgId
-      ? await env.DB.prepare("SELECT * FROM organizations WHERE id=?").bind(orgId).first()
-      : await env.DB.prepare("SELECT * FROM organizations ORDER BY name LIMIT 1").first();
+    let orgId = url.searchParams.get("org_id") || "";
+    if (!orgId) {
+      const oScope = buildOrgFilter(allowedOrgIds, "", "id");
+      const firstOrg = await env.DB.prepare(`SELECT id FROM organizations ${oScope.sql ? `WHERE ${oScope.sql}` : ""} ORDER BY name LIMIT 1`).bind(...oScope.params).first();
+      orgId = firstOrg?.id || "";
+    }
+    if (!orgId || !canAccessOrg(allowedOrgIds, orgId)) return new Response("Forbidden or organization not found.", { status: 403 });
+    const org = await env.DB.prepare("SELECT * FROM organizations WHERE id=?").bind(orgId).first();
     if (!org) return new Response("No organization found.", { status: 404 });
     const domains = (await env.DB.prepare("SELECT * FROM domains WHERE org_id=? ORDER BY is_primary DESC, domain ASC").bind(org.id).all()).results || [];
     const findings = (await env.DB.prepare("SELECT * FROM security_findings WHERE org_id=? AND status='open' ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END").bind(org.id).all()).results || [];
@@ -1155,11 +1199,11 @@ async function handleApi(request, env, ctx) {
     return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
   }
 
-  // Settings & Threat Intel API Keys
+  // Settings & Threat Intel API Keys (Admin only — managed in Pulse Home)
   if (method === "GET" && path === "/api/settings") {
-    const map = await getSettingsMap(env);
+    if (!authUser.is_admin) return errResp(request, "Administrator privileges required (managed in Pulse Home).", 403);
     const safe = {};
-    for (const [k, v] of Object.entries(map)) {
+    for (const [k, v] of Object.entries(settings)) {
       if (SECRET_SETTING_KEYS.has(k)) {
         safe[k] = v ? "••••••••" + v.slice(-4) : "";
         safe[`${k}_configured`] = Boolean(v);
@@ -1171,6 +1215,7 @@ async function handleApi(request, env, ctx) {
   }
 
   if (method === "PUT" && path === "/api/settings") {
+    if (!authUser.is_admin) return errResp(request, "Administrator privileges required (managed in Pulse Home).", 403);
     const b = await readJson(request);
     const allowed = [
       "pulsermm_url", "pulsepatch_url", "pulsehome_url", "auto_ticket_critical",
@@ -1180,7 +1225,6 @@ async function handleApi(request, env, ctx) {
     for (const k of allowed) {
       if (k in b && b[k] !== undefined) {
         const val = String(b[k]).trim();
-        // Don't overwrite secrets with masked placeholder
         if (SECRET_SETTING_KEYS.has(k) && val.startsWith("••••")) continue;
         await setSetting(env, k, val);
       }
@@ -1189,32 +1233,38 @@ async function handleApi(request, env, ctx) {
     return jsonResp(request, { ok: true });
   }
 
-  // Sidebar Badges (strictly scoped to selected org_id when provided)
+  // Sidebar Badges (strictly scoped to selected org_id & allowed_clients)
   if (method === "GET" && path === "/api/badges") {
-    const orgId = url.searchParams.get("org_id") || "";
-    const bind = orgId ? [orgId] : [];
-    const domRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM domains ${orgId ? "WHERE org_id=?" : ""}`).bind(...bind).first();
-    const dwRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM darkweb_exposures WHERE status NOT IN ('mitigated','false_positive') ${orgId ? "AND org_id=?" : ""}`).bind(...bind).first();
-    const fndRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM security_findings WHERE status='open' ${orgId ? "AND org_id=?" : ""}`).bind(...bind).first();
+    const reqOrgId = url.searchParams.get("org_id") || "";
+    const scope = buildOrgFilter(allowedOrgIds, reqOrgId, "org_id");
+    if (scope.forbidden) return errResp(request, "Forbidden: you do not have access to this client.", 403);
+    const domRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM domains ${scope.sql ? `WHERE ${scope.sql}` : ""}`).bind(...scope.params).first();
+    const dwRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM darkweb_exposures WHERE status NOT IN ('mitigated','false_positive') ${scope.sql ? `AND ${scope.sql}` : ""}`).bind(...scope.params).first();
+    const fndRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM security_findings WHERE status='open' ${scope.sql ? `AND ${scope.sql}` : ""}`).bind(...scope.params).first();
     return jsonResp(request, {
-      org_id: orgId,
+      org_id: reqOrgId,
       domains_count: Number(domRow?.c || 0),
       active_exposures: Number(dwRow?.c || 0),
       open_findings: Number(fndRow?.c || 0),
     });
   }
 
-  // Audit Log (scoped to selected org_id when an individual client is selected)
+  // Audit Log (scoped to selected org_id and user's allowed_clients)
   if (method === "GET" && path === "/api/audit") {
-    const orgId = url.searchParams.get("org_id") || "";
+    const reqOrgId = url.searchParams.get("org_id") || "";
+    if (reqOrgId && !canAccessOrg(allowedOrgIds, reqOrgId)) {
+      return errResp(request, "Forbidden: you do not have access to this client.", 403);
+    }
     const rows = (await env.DB.prepare("SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 120").all()).results || [];
-    if (!orgId) return jsonResp(request, { audit: rows.slice(0, 80) });
-    const org = await env.DB.prepare("SELECT name, primary_domain FROM organizations WHERE id=?").bind(orgId).first();
-    if (!org) return jsonResp(request, { audit: [] });
-    const doms = (await env.DB.prepare("SELECT domain FROM domains WHERE org_id=?").bind(orgId).all()).results || [];
-    const targets = (await env.DB.prepare("SELECT target_value FROM darkweb_targets WHERE org_id=?").bind(orgId).all()).results || [];
+    if (!reqOrgId && allowedOrgIds === null) return jsonResp(request, { audit: rows.slice(0, 80) });
+    const filterIds = reqOrgId ? [reqOrgId] : (allowedOrgIds || []);
+    if (filterIds.length === 0) return jsonResp(request, { audit: [] });
+    const ph = filterIds.map(() => "?").join(",");
+    const orgs = (await env.DB.prepare(`SELECT name, primary_domain FROM organizations WHERE id IN (${ph})`).bind(...filterIds).all()).results || [];
+    const doms = (await env.DB.prepare(`SELECT domain FROM domains WHERE org_id IN (${ph})`).bind(...filterIds).all()).results || [];
+    const targets = (await env.DB.prepare(`SELECT target_value FROM darkweb_targets WHERE org_id IN (${ph})`).bind(...filterIds).all()).results || [];
     const matchSet = new Set(
-      [org.name, org.primary_domain, ...doms.map((d) => d.domain), ...targets.map((t) => t.target_value)]
+      [...orgs.flatMap((o) => [o.name, o.primary_domain]), ...doms.map((d) => d.domain), ...targets.map((t) => t.target_value)]
         .map((v) => String(v || "").trim().toLowerCase())
         .filter(Boolean),
     );
@@ -1238,6 +1288,13 @@ export default {
     try {
       if (url.pathname.startsWith("/api/")) {
         return await handleApi(request, env, ctx);
+      }
+      // Enforce Pulse Home SSO login gate on main console HTML
+      if (url.pathname === "/" || url.pathname === "/index.html") {
+        const user = await getSessionUser(request, env);
+        if (!user) {
+          return Response.redirect(new URL("/login.html", url.origin).toString(), 302);
+        }
       }
       return await env.ASSETS.fetch(request);
     } catch (err) {
