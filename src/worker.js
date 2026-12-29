@@ -544,10 +544,11 @@ async function handleApi(request, env, ctx) {
       )
       .run();
     await logAudit(env, payload.email, "sso.login", "pulse-home", "Signed into PulseSecure via Pulse Home SSO");
+    const nextView = String(url.searchParams.get("next") || "").replace(/[^a-z0-9_-]/gi, "");
     const cookie = `${SESSION_COOKIE}=${encodeURIComponent(sessTok)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_SEC}`;
     return new Response(null, {
       status: 302,
-      headers: { Location: new URL("/", url.origin).toString(), "Set-Cookie": cookie },
+      headers: { Location: new URL(nextView ? `/#${nextView}` : "/", url.origin).toString(), "Set-Cookie": cookie },
     });
   }
 
