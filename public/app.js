@@ -165,7 +165,21 @@ const PS = {
     this.render();
   },
 
+  async refreshBadges() {
+    try {
+      const b = await this.api(`/api/badges${this.orgQuery()}`);
+      document.getElementById("badge-domains").textContent = b.domains_count || 0;
+      const dwBadge = document.getElementById("badge-darkweb");
+      dwBadge.textContent = b.active_exposures || 0;
+      dwBadge.style.display = b.active_exposures > 0 ? "" : "none";
+      const fBadge = document.getElementById("badge-findings");
+      fBadge.textContent = b.open_findings || 0;
+      fBadge.style.display = b.open_findings > 0 ? "" : "none";
+    } catch {}
+  },
+
   async render() {
+    this.refreshBadges();
     const c = document.getElementById("view-container");
     c.innerHTML = `<div class="loading-box">Loading ${this.esc(this.state.view)}...</div>`;
     try {
@@ -751,6 +765,7 @@ const PS = {
     try {
       await this.api(`/api/darkweb/exposures/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ status }) });
       this.toast(`Status updated to ${status.replace("_", " ")}.`);
+      this.refreshBadges();
     } catch (err) { this.toast(err.message, "err"); }
   },
 
@@ -892,6 +907,7 @@ const PS = {
   async updateFindingStatus(id, status) {
     await this.api(`/api/findings/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ status }) });
     this.toast(`Finding updated to ${status}.`);
+    this.refreshBadges();
   },
 
   async escalateFinding(id, btn) {
@@ -972,9 +988,11 @@ const PS = {
 
   // ---------------- SETTINGS ----------------
   async renderSettings(c) {
-    const [sData, aData] = await Promise.all([this.api("/api/settings"), this.api("/api/audit")]);
+    const [sData, aData] = await Promise.all([this.api("/api/settings"), this.api(`/api/audit${this.orgQuery()}`)]);
     const s = sData.settings || {};
     const audit = aData.audit || [];
+    const activeOrg = this.state.orgs.find((o) => o.id === this.state.orgId);
+    const scopeText = activeOrg ? `Filtered to ${activeOrg.name}` : "All Clients";
 
     c.innerHTML = `
       <form id="settings-form" class="card">
@@ -1006,12 +1024,12 @@ const PS = {
       </form>
 
       <div class="card">
-        <div class="card-hdr"><div><h2>Recent Security Audit Log</h2><p>Last scheduled sweep: ${this.esc(this.fmtDate(s.last_cron_at))}</p></div></div>
+        <div class="card-hdr"><div><h2>Recent Security Audit Log (${this.esc(scopeText)})</h2><p>Last scheduled sweep: ${this.esc(this.fmtDate(s.last_cron_at))}</p></div></div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
             <tbody>
-              ${audit.slice(0, 30).map((a) => `
+              ${audit.length ? audit.slice(0, 30).map((a) => `
                 <tr>
                   <td class="muted" style="font-size:11.5px;white-space:nowrap">${this.esc(this.fmtDate(a.created_at))}</td>
                   <td>${this.esc(a.actor)}</td>
@@ -1019,7 +1037,7 @@ const PS = {
                   <td class="mono">${this.esc(a.target)}</td>
                   <td class="muted" style="font-size:12px">${this.esc(a.detail)}</td>
                 </tr>
-              `).join("")}
+              `).join("") : `<tr><td colspan="5" class="muted" style="text-align:center;padding:20px">No audit entries for ${this.esc(scopeText)}.</td></tr>`}
             </tbody>
           </table>
         </div>

@@ -1189,10 +1189,44 @@ async function handleApi(request, env, ctx) {
     return jsonResp(request, { ok: true });
   }
 
-  // Audit Log
+  // Sidebar Badges (strictly scoped to selected org_id when provided)
+  if (method === "GET" && path === "/api/badges") {
+    const orgId = url.searchParams.get("org_id") || "";
+    const bind = orgId ? [orgId] : [];
+    const domRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM domains ${orgId ? "WHERE org_id=?" : ""}`).bind(...bind).first();
+    const dwRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM darkweb_exposures WHERE status NOT IN ('mitigated','false_positive') ${orgId ? "AND org_id=?" : ""}`).bind(...bind).first();
+    const fndRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM security_findings WHERE status='open' ${orgId ? "AND org_id=?" : ""}`).bind(...bind).first();
+    return jsonResp(request, {
+      org_id: orgId,
+      domains_count: Number(domRow?.c || 0),
+      active_exposures: Number(dwRow?.c || 0),
+      open_findings: Number(fndRow?.c || 0),
+    });
+  }
+
+  // Audit Log (scoped to selected org_id when an individual client is selected)
   if (method === "GET" && path === "/api/audit") {
-    const rows = (await env.DB.prepare("SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 80").all()).results || [];
-    return jsonResp(request, { audit: rows });
+    const orgId = url.searchParams.get("org_id") || "";
+    const rows = (await env.DB.prepare("SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 120").all()).results || [];
+    if (!orgId) return jsonResp(request, { audit: rows.slice(0, 80) });
+    const org = await env.DB.prepare("SELECT name, primary_domain FROM organizations WHERE id=?").bind(orgId).first();
+    if (!org) return jsonResp(request, { audit: [] });
+    const doms = (await env.DB.prepare("SELECT domain FROM domains WHERE org_id=?").bind(orgId).all()).results || [];
+    const targets = (await env.DB.prepare("SELECT target_value FROM darkweb_targets WHERE org_id=?").bind(orgId).all()).results || [];
+    const matchSet = new Set(
+      [org.name, org.primary_domain, ...doms.map((d) => d.domain), ...targets.map((t) => t.target_value)]
+        .map((v) => String(v || "").trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const filtered = rows.filter((r) => {
+      const t = String(r.target || "").trim().toLowerCase();
+      if (matchSet.has(t)) return true;
+      for (const m of matchSet) {
+        if (m.length >= 4 && (t.includes(m) || String(r.detail || "").toLowerCase().includes(m))) return true;
+      }
+      return false;
+    });
+    return jsonResp(request, { audit: filtered.slice(0, 80) });
   }
 
   return errResp(request, `Unknown API route: ${method} ${path}`, 404);
